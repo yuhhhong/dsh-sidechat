@@ -14,7 +14,7 @@ A side chat plugin for DeepSeek Harness (DSH). It opens temporary side conversat
 - **Quote in side chat**: Select text in the main conversation and click **引用到侧聊** (Quote in side chat), beside the native quote action. Quotes stay inline with the draft, show their full text on hover when truncated, support removal with the icon button, Backspace, or Delete, and can be sent without additional text. With no open side chat, the action creates a blank tab first.
 - **Live permission and model switching**: New side chats select **Default** (`workspace-write + never`: workspace writes allowed, no approval prompts) instead of inheriting the main conversation's permissions. Switch back to Default or choose a host permission preset, model, and reasoning effort before the first message or while a response is running. Permission changes apply to subsequent tool calls in that side chat, while model and reasoning effort changes take effect on the next model execution step without interrupting in-flight work.
 - **Prompt-defined execution boundaries**: Uses boundary instructions to treat inherited history as reference context only rather than active tasks. By default, the assistant performs non-mutating exploration, avoids interacting with subagents, and requires explicit user requests in the side chat before modifying state or messaging the main conversation.
-- **Lifecycle cleanup and catalog filtering**: Reconnects active side chats and sent messages across page refreshes within the same DSH run, and does not reopen old side chat tabs after restarting DSH. Closing a tab with `×` stops pending work, releases subagent capacity, and hides the finished entry from the header **子智能体** (Subagents) catalog.
+- **Refreshing the page restores open side chats** and sent messages within the same DSH run. Restarting DSH ends those side chats. Closing a tab with `×` stops pending work, releases subagent capacity, and hides the finished entry.
 
 ## Installation
 
@@ -42,7 +42,12 @@ To uninstall:
 dsh plugin --profile web remove @yuhhhong/dsh-sidechat
 ```
 
-The current plugin version is `0.1.17`. The supported DSH version range is `>=0.2.2-rc.2 <0.3.0-0`.
+## DSH compatibility
+
+This source tree supports `>=0.2.2-rc.2 <0.3.0-0 || ^0.3.0-rc.1`. The plugin detects the available host APIs automatically.
+
+- **DSH 0.3** support starts at `0.3.0-rc.1`. Opening a side chat captures visible text from user messages, assistant replies and tool results through the last completed turn. The first question sends this snapshot as reference context. It excludes images, reasoning, tool arguments and system instructions. Upload any images you need directly in the side chat.
+- **DSH 0.2** retains the history seed and header catalog. **A future plugin release will remove 0.2 support.** No removal version has been set.
 
 ## Usage
 
@@ -62,9 +67,11 @@ The current plugin version is `0.1.17`. The supported DSH version range is `>=0.
 - **Residency and release**: To prevent DSH from automatically delivering completion notices back to the main conversation when a turn ends, an activated side chat keeps its managed instance resident while the tab remains open. Collapsing the sidebar, switching tabs, switching main conversations, or stopping the current turn does not release subagent capacity; click `×` on the tab to close and clean it up.
 - **Tab naming**: Each tab keeps its initial name **侧边聊天 n** (`n` is the number of open side chats in the main conversation plus one at creation time). Existing tabs are not renumbered, and sending messages or changing subsession titles does not rename the tab.
 - **Drafts and recovery**: Refreshing the page restores the side chat identity and sent messages for the current DSH run. Unsent text and attachment drafts are kept in memory for the current page session across tab switches.
-- **Logs and catalog**: The header **子智能体** (Subagents) catalog lists open side chats and hides them once they are closed and cleaned up. Host session logs are retained on disk and remain searchable under the host's default history rules.
+- **Session logs remain searchable** under the host's default history rules after cleanup removes the side chat from the session panel or legacy header catalog.
 
 ## Local Development
+
+Search for `TODO(dsh-0.2)` when retiring 0.2 support. Remove the legacy provider, history seed, service fallbacks and header catalog integration, narrow `peerDependencies` and drop legacy-only tests. Keep the breadcrumb filter for 0.3.
 
 Run syntax checks and tests:
 

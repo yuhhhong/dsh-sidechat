@@ -10,9 +10,7 @@ window.__ModuleLoader__.load({
     const PANEL = 'dshSidechat.conversation';
     const originalRoot = 'conversation.session';
     const nativeSlot = (name) => `dshSidechat.native.${name}`;
-    const catalogActionsSlot = 'conversation.session.header.actions';
     const catalogLineageSlot = 'conversation.session.header.lineage';
-    const catalogFooterSlot = 'conversation.session.header.actions.subagent.footer';
     const catalogSlot = (name) => `dshSidechat.catalog.${name}`;
     const SidechatContext = React.createContext(null);
     const dictionaries = {
@@ -229,8 +227,15 @@ window.__ModuleLoader__.load({
       const model = manager.parent(id);
       return React.useSyncExternalStore(model.subscribe, model.getSnapshot, model.getSnapshot);
     }
+    function historyBoundary(record) {
+      // TODO(dsh-0.2): 后续版本移除旧版记录未提供子会话边界时的种子序号回退。
+      return record.historyBoundarySeq ?? record.cutoffSeq + 1;
+    }
+    function internalSource(source) {
+      return source?.kind === 'sidechat-lease' || source?.kind === 'sidechat-background';
+    }
     function isNewNode(node, boundary) {
-      return node !== undefined && node.anchorSeq > boundary && node.data?.source?.kind !== 'sidechat-lease';
+      return node !== undefined && node.anchorSeq > boundary && !internalSource(node.data?.source);
     }
 
     // 只投影目录视图；宿主会话、日志与共享投影保持原样。
@@ -255,6 +260,32 @@ window.__ModuleLoader__.load({
         return [parentId, { ...projection, values: { ...projection.values, subagentCatalog: visible } }];
       }));
       return changed ? { ...snapshot, projectionsBySession } : snapshot;
+    }
+
+    // 会话面板将整个子代理树平铺。只在对应会话下隐藏已经确认关闭的分支。
+    function activityCatalogSnapshot(snapshot, parents, projections) {
+      let result = snapshot;
+      for (const [parentId, activities] of snapshot) {
+        const items = activities.get('subagents');
+        const closed = parents[parentId]?.closed;
+        if (!items?.length || !closed?.size) {
+          continue;
+        }
+        const hidden = new Set(closed);
+        for (const id of hidden) {
+          for (const child of projections[id]?.values?.subagentCatalog ?? []) {
+            hidden.add(child.id);
+          }
+        }
+        const visible = items.filter((item) => !hidden.has(item.id));
+        if (visible.length !== items.length) {
+          if (result === snapshot) {
+            result = new Map(snapshot);
+          }
+          result.set(parentId, new Map(activities).set('subagents', visible));
+        }
+      }
+      return result;
     }
 
     const QUOTE_MARKER = '\uFFFC';
@@ -871,7 +902,7 @@ window.__ModuleLoader__.load({
     }
     function FilteredChat({ component: Component, nativeProps }) {
       const { record, historySource } = React.useContext(SidechatContext);
-      const boundary = record.cutoffSeq + 1;
+      const boundary = historyBoundary(record);
       const historyStart = React.useMemo(() => sidechatHistoryStart(historySource, boundary), [historySource, boundary]);
       const reachedStart = React.useSyncExternalStore(historyStart.subscribe, historyStart.getSnapshot, historyStart.getSnapshot);
       const sessionCache = React.useMemo(() => new WeakMap(), [reachedStart]);
@@ -906,7 +937,7 @@ window.__ModuleLoader__.load({
     }
     function FilteredFlow({ component: Component, nativeProps }) {
       const { record } = React.useContext(SidechatContext);
-      const boundary = record.cutoffSeq + 1;
+      const boundary = historyBoundary(record);
       const chat = nativeProps.useChat((snapshot) => snapshot);
       const conversation = nativeProps.useConversation((snapshot) => snapshot);
       const groups = conversation.views.grouped('chat');
@@ -927,11 +958,20 @@ window.__ModuleLoader__.load({
         }
         return (filterGroup(groups?.groupSource(entry.key).getSnapshot())?.members.length ?? 0) > 0;
       });
-      return h(Component, { ...nativeProps, entries, useChatGroup, pendingInputs: nativeProps.pendingInputs.filter((item) => item.source?.kind !== 'sidechat-lease') });
+      return h(Component, { ...nativeProps, entries, useChatGroup, pendingInputs: nativeProps.pendingInputs.filter((item) => !internalSource(item.source)) });
     }
 
-    function registerCatalogFilter(ctx, manager, name, id) {
-      const entry = ctx.slots.entries(name).find((candidate) => id === undefined || candidate.options.id === id);
+    const catalogFilters = new WeakSet();
+    function catalogEntry(ctx, name, id, mode) {
+      return ctx.slots.entries(name).find((entry) => !catalogFilters.has(entry.component)
+        && (id === undefined || entry.options.id === id)
+        && (mode !== 'activity' || entry.children?.['conversation.session.panel.activity.item.actions'] !== undefined));
+    }
+
+    function registerCatalogFilter(ctx, manager, name, id, mode, entry = catalogEntry(ctx, name, id, mode)) {
+      if (entry === undefined) {
+        return;
+      }
       // 宿主按 priority 升序选择，同 ID 的包装项必须排在原生项前面。
       const options = { ...entry.options, name, priority: (entry.options.priority ?? 0) - 1 };
       for (const key of ['store', 'locale', 'inject', 'select']) {
@@ -950,15 +990,16 @@ window.__ModuleLoader__.load({
         const projections = props.useSessions((state) => state.projectionsBySession);
         const parentId = props.lineageSessionId ?? props.sessionId;
         React.useEffect(() => { manager.ensureCatalog(parentId); }, [parentId, projections, parents]);
-        const useSessions = React.useMemo(() => {
+        const useCatalog = React.useMemo(() => {
           const cache = new WeakMap();
-          return (selector, equal) => props.useSessions((snapshot) => {
+          const useSource = mode === 'activity' ? props.useActivityItems : props.useSessions;
+          return (selector, equal) => useSource((snapshot) => {
             if (!cache.has(snapshot)) {
-              cache.set(snapshot, catalogSnapshot(snapshot, parents));
+              cache.set(snapshot, mode === 'activity' ? activityCatalogSnapshot(snapshot, parents, projections) : catalogSnapshot(snapshot, parents));
             }
             return selector(cache.get(snapshot));
           }, equal);
-        }, [props.useSessions, parents]);
+        }, [props.useSessions, props.useActivityItems, parents, projections]);
         const prepareCatalog = React.useCallback(async (sessionId) => {
           await ctx.sessions.refreshProjections(sessionId);
           if (manager.catalogEntries(sessionId).some((child) => child.id.startsWith('sidechat-'))) {
@@ -980,9 +1021,46 @@ window.__ModuleLoader__.load({
             await ctx.sessions.refreshProjections(child.id);
           }
         }, []);
-        return h(Component, { ...props, useSessions, prepareCatalog, ...(renderSlot === undefined ? {} : { renderSlot }) });
+        const filtered = mode === 'activity' ? { useActivityItems: useCatalog } : { useSessions: useCatalog, prepareCatalog };
+        return h(Component, { ...props, ...filtered, ...(renderSlot === undefined ? {} : { renderSlot }) });
       }
-      return ctx.slots.register(options, FilteredCatalog);
+      catalogFilters.add(FilteredCatalog);
+      const unregister = ctx.slots.register(options, FilteredCatalog);
+      const children = Object.keys(entry.children ?? {});
+      const unmirror = children.length ? mirrorNativeSession(ctx, children, catalogSlot) : undefined;
+      return () => {
+        unmirror?.();
+        unregister();
+      };
+    }
+
+    // 面板可以在侧聊之后挂载或重载，注册包装项本身也会同步触发订阅通知。
+    function watchCatalogFilter(ctx, manager, name, id, mode) {
+      let current;
+      let dispose;
+      const refresh = () => {
+        const entry = catalogEntry(ctx, name, id, mode);
+        if (entry === current) {
+          return;
+        }
+        current = entry;
+        dispose?.();
+        dispose = entry && registerCatalogFilter(ctx, manager, name, id, mode, entry);
+      };
+      const unsubscribe = ctx.slots.subscribe(name, refresh);
+      refresh();
+      return () => {
+        unsubscribe();
+        dispose?.();
+      };
+    }
+
+    function registerCatalogCompatibility(ctx, manager) {
+      const watch = (name, id, mode) => ctx.slots.inject(name, () => watchCatalogFilter(ctx, manager, name, id, mode));
+      watch('conversation.chat.aside', undefined, 'activity');
+      // TODO(dsh-0.2): 后续版本移除旧标题栏目录。两版的面包屑都需要过滤。
+      watch('conversation.session.header.actions', 'subagent-catalog');
+      watch(catalogLineageSlot);
     }
 
     function mirrorNativeSession(ctx, roots = [originalRoot, 'conversation.composer'], slotName = nativeSlot) {
@@ -1096,7 +1174,7 @@ window.__ModuleLoader__.load({
               }
               if (nextChild !== null && reference === null) {
                 yield { ok: true, value: { phase: 'opening', record, reference: null } };
-                reference = ctx.sessions.retain({ parentSessionId: target.parentId, childSessionId: nextChild, mode: 'continuable' }, { source: 'sidebarChat', signal });
+                reference = ctx.sessions.retain({ parentSessionId: target.parentId, childSessionId: nextChild, mode: 'continuable' }, { source: 'sidebarChat', facets: { conversation: true }, signal });
                 childId = nextChild;
                 try {
                   await reference.ready;
@@ -2154,9 +2232,7 @@ window.__ModuleLoader__.load({
           [nativeSlot(originalRoot)]: { kind: 'single', scope: 'session' },
           [nativeSlot('conversation.composer')]: { kind: 'chain', scope: 'session' },
         }, inject: (sessionId) => ({ hooks: { composerBlock: ctx.conversation.blocks.storeFor(sessionId) } }) }, NativeConversation));
-        ctx.slots.inject(catalogSlot(catalogFooterSlot), () => mirrorNativeSession(ctx, [catalogFooterSlot], catalogSlot));
-        ctx.slots.inject(catalogActionsSlot, () => registerCatalogFilter(ctx, manager, catalogActionsSlot, 'subagent-catalog'));
-        ctx.slots.inject(catalogLineageSlot, () => registerCatalogFilter(ctx, manager, catalogLineageSlot));
+        registerCatalogCompatibility(ctx, manager);
         ctx.slots.inject(originalRoot, () => mirrorNativeSession(ctx));
         ctx.effect(() => ctx.sidebarRight.registerCloseHandler(KIND, (parentId, tab) => {
           const target = parseAddress(tab.contentId);

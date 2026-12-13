@@ -2,9 +2,50 @@ import { randomUUID } from 'node:crypto';
 import { LIMIT, PROVIDER, boundaryText, captureBackground, userMessage } from './background.js';
 import { continuationContent, currentSelection, prepareContent, storeUpload, validateSelection } from './input.js';
 
+function service(ctx, key) {
+  return typeof ctx.get === 'function' ? ctx.get(key) : ctx[key];
+}
+
+function currentDirectory(ctx, session) {
+  const directory = service(ctx, 'workingDirectory');
+  if (typeof directory?.get === 'function') {
+    return directory.get(session);
+  }
+  // TODO(dsh-0.2): 后续版本移除旧版会话头的工作目录回退。
+  return session.header.cwd;
+}
+
+function modelCatalog(ctx) {
+  const models = service(ctx, 'modelController');
+  if (typeof models?.catalog === 'function') {
+    return models.catalog();
+  }
+  // TODO(dsh-0.2): 后续版本移除旧版会话控制器的模型目录入口。
+  const sessions = service(ctx, 'sessionController');
+  if (typeof sessions?.modelCatalog === 'function') {
+    return sessions.modelCatalog();
+  }
+  throw new Error('宿主模型目录服务不可用。');
+}
+
+// TODO(dsh-0.2): 后续版本移除种子协议检测。内置提供方尚未注册时才借助旧版目录入口判断。
+function usesHistorySeed(ctx) {
+  for (const name of ['spawn', 'fork']) {
+    const provider = ctx.subagents?.getProvider?.(name);
+    if (provider?.continuable === true) {
+      return false;
+    }
+    if (typeof provider?.prepareContinuable === 'function') {
+      return true;
+    }
+  }
+  return typeof service(ctx, 'sessionController')?.modelCatalog === 'function';
+}
+
 export class SidechatController {
   constructor(ctx) {
     this.ctx = ctx;
+    this.usesSeed = usesHistorySeed(ctx);
     this.bootId = randomUUID();
     this.records = new Map();
     this.closed = new Set();
@@ -24,6 +65,7 @@ export class SidechatController {
       title: record.title,
       status: record.status,
       cutoffSeq: record.cutoffSeq,
+      historyBoundarySeq: record.historyBoundarySeq,
       cutoffTime: record.cutoffTime,
       createdAt: record.createdAt,
       running: child?.status === 'running',
@@ -65,7 +107,7 @@ export class SidechatController {
       throw new Error('当前主会话最多打开 3 个侧聊，请先关闭不用的侧聊。');
     }
     const number = count + 1;
-    const background = captureBackground(parent);
+    const background = captureBackground(parent, this.usesSeed);
     const selection = parent.model.current();
     const agentOptions = { ...parent.options, ...selection };
     if (selection !== undefined && selection.reasoningEffort === undefined) {
@@ -86,7 +128,7 @@ export class SidechatController {
       requests: new Map(),
       submitting: null,
       selecting: false,
-      cwd: parent.session.header.cwd,
+      cwd: currentDirectory(this.ctx, parent.session),
       controller: new AbortController(),
       activation: null,
       starting: null,
@@ -108,8 +150,8 @@ export class SidechatController {
     const record = this.requireRecord(parent, input.id);
     const child = this.requireChild(record);
     const [models, skills] = await Promise.all([
-      this.ctx.sessionController.modelCatalog(),
-      this.ctx.skills.list({ scope: child ?? parent, cwd: child?.session.header.cwd ?? record.cwd, signal }),
+      modelCatalog(this.ctx),
+      this.ctx.skills.list({ scope: child ?? parent, cwd: child === undefined ? record.cwd : currentDirectory(this.ctx, child.session), signal }),
     ]);
     const permissions = this.ctx.permissionPresets.catalog();
     return { ...this.list(parent.id), record: this.describe(record), catalog: { models, permissions: { ...permissions, options: [{ value: 'default', name: '默认' }, ...permissions.options] }, skills: skills.filter((skill) => skill.invocation.userInvocable), selection: currentSelection(record, child) ?? models.default } };
@@ -217,7 +259,7 @@ export class SidechatController {
         signal.throwIfAborted();
         await this.ctx.subagents.prompt({ childSessionId: record.id, requestId: input.requestId ?? randomUUID(), delivery: input.delivery ?? 'queue', content: parts, ...(input.clientTimeZone === undefined ? {} : { clientTimeZone: input.clientTimeZone }) }, signal);
       } else {
-        const selection = record.selection ?? (await this.ctx.sessionController.modelCatalog()).default;
+        const selection = record.selection ?? (await modelCatalog(this.ctx)).default;
         if (record.selection === undefined) {
           await this.applySelection(record, selection, signal);
         }
@@ -266,8 +308,13 @@ export class SidechatController {
     if (record === undefined) {
       return;
     }
-    // 清除 seed 重放出的主会话待办，随后只接收侧聊的新输入。
-    agent.inbox.clear();
+    if (record.background !== undefined) {
+      // 非唤醒消息会在首问前被同一步取走，避免独立执行一次背景。
+      agent.inject(record.background);
+    } else {
+      // TODO(dsh-0.2): 后续版本移除旧版种子重放的主会话待办清理。
+      agent.inbox.clear();
+    }
     this.applyPermission(agent.session, record.permission);
     const { provider, model, reasoningEffort } = record.agentOptions;
     if (provider !== undefined && model !== undefined) {

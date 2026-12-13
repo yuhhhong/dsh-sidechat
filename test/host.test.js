@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { apply } from '../index.js';
 import { captureBackground } from '../src/host/background.js';
 import { SidechatController } from '../src/host/controller.js';
 
@@ -162,6 +163,117 @@ function harness() {
   const state = { ctx, agents, starts, prompts, uploads, skillLookups, validations, models, permissions, permissionChanges, disposed: () => disposed, controller: new SidechatController(ctx) };
   return state;
 }
+
+function mount(state, local) {
+  const { ctx } = state;
+  ctx.get = (name) => ctx[name];
+  ctx.effect = (effect) => effect();
+  ctx.reflect = { provide(name, service) { state.controller = service; } };
+  ctx.subagents.getProvider = (name) => name === 'spawn' ? local : undefined;
+  ctx.subagents.registerProvider = (provider) => { state.provider = provider; };
+  ctx.on = () => {};
+  ctx.tools = { register() {} };
+  ctx.typert = { register() {} };
+  apply(ctx);
+}
+
+test('内置提供方尚未挂载时，两版宿主仍可注册侧聊并读取模型目录', async () => {
+  const legacy = harness();
+  const modern = harness();
+  delete modern.ctx.sessionController;
+  modern.ctx.modelController = { catalog: async () => modern.models };
+  for (const state of [legacy, modern]) {
+    mount(state);
+    const parent = parentFixture();
+    const { record } = state.controller.create(parent);
+    assert.deepEqual((await state.controller.catalog(parent, record)).catalog.models, state.models);
+    assert.equal(record.historyBoundarySeq, state === legacy ? record.cutoffSeq + 1 : -1);
+  }
+  assert.equal(typeof legacy.provider.prepareContinuable, 'function');
+  assert.equal(modern.provider.continuable, true);
+});
+
+test('新版使用独立可续聊提供方，首问只注入打开时已完成轮次的可见文本', async () => {
+  const state = harness();
+  delete state.ctx.sessionController;
+  state.ctx.modelController = { catalog: async () => state.models };
+  state.ctx.workingDirectory = { get: () => '/worktree' };
+  mount(state, { continuable: true });
+  assert.equal(state.provider.continuable, true);
+  assert.equal(state.provider.inheritsParentContext, false);
+  assert.equal(Object.hasOwn(state.provider, 'prepareContinuable'), false);
+  const parent = parentFixture();
+  parent.model.current = () => undefined;
+  const message = (seq, type, role, text) => ({ seq, type, data: { message: { role, content: [{ type: 'text', text }] } } });
+  parent.events.splice(2, 2,
+    message(2, 'assistant/message', 'assistant', '已被压缩'),
+    message(3, 'system/message', 'system', '不应继承的系统指令'),
+    message(4, 'tool/result', 'tool', '可见工具结果'),
+    message(5, 'assistant/message', 'assistant', '已完成的答案'),
+    { type: 'turn/end', seq: 6, time: 123 },
+    message(7, 'assistant/message', 'assistant', '尚未结束'),
+  );
+  parent.events[5].data.message.content.push({ type: 'reasoning', text: '内部推理' }, { type: 'tool-call', arguments: '调用参数' });
+  parent.session.surface = {
+    nodes: [1, 3, 4, 5, 7],
+    deriveEventMessage: (event) => event.seq === 1 ? { role: 'user', ...event.data } : event.data.message,
+  };
+  const { record } = state.controller.create(parent);
+  assert.equal(record.cutoffSeq, 6);
+  assert.equal(record.cutoffTime, 123);
+  assert.equal(record.historyBoundarySeq, -1);
+  assert.equal(state.starts.length, 0);
+  parent.events[1].data.content[0].text = '随后修改';
+  parent.events.push({ type: 'turn/end', seq: 8 });
+  const { catalog } = await state.controller.catalog(parent, record);
+  assert.deepEqual(catalog.selection, state.models.default);
+  assert.equal(state.skillLookups[0].cwd, '/worktree');
+  await state.controller.send(parent, { id: record.id, text: '首问' });
+  const child = state.agents.get(record.id);
+  assert.equal(child.cleared(), 0);
+  assert.equal(child.lease.source.kind, 'sidechat-background');
+  assert.equal(child.lease.source.form, 'context');
+  const text = child.lease.content[0].text;
+  assert.match(text, /已完成的问题.*可见工具结果.*已完成的答案.*reference context only/s);
+  assert.doesNotMatch(text, /已被压缩|不应继承|内部推理|调用参数|尚未结束|随后修改/);
+  assert.equal(state.starts[0].cwd, '/worktree');
+  assert.equal(state.starts[0].agentOptions.model, 'current');
+  assert.deepEqual(state.starts[0].prompt, [{ type: 'text', text: '首问' }]);
+  child.listeners.get('agent/status')({ status: 'idle' });
+  assert.equal(child.lease.source.kind, 'sidechat-lease');
+  await state.controller.send(parent, { id: record.id, text: '续聊' });
+  assert.equal(state.prompts.length, 1);
+  await state.controller.end(parent, record.id);
+});
+
+test('缺少投影方法时兼容非零起始序号，投影主动隐藏的正文不回退', () => {
+  const parent = parentFixture();
+  for (const event of parent.events) {
+    event.seq += 200;
+  }
+  const snapshot = captureBackground(parent, false);
+  assert.equal(snapshot.cutoffSeq, 202);
+  assert.match(snapshot.background.content[0].text, /已完成的问题/);
+  parent.session.surface = { nodes: [201], deriveEventMessage: () => null };
+  assert.doesNotMatch(captureBackground(parent, false).background.content[0].text, /已完成的问题/);
+});
+
+test('旧版提供方可独立兼容新版目录，种子保持原有历史序号与关闭校验', async () => {
+  const state = harness();
+  delete state.ctx.sessionController;
+  state.ctx.modelController = { catalog: async () => state.models };
+  mount(state, { prepareContinuable() {} });
+  assert.equal(state.provider.inheritsParentContext, true);
+  const parent = parentFixture();
+  const { record } = state.controller.create(parent);
+  const request = { sessionId: record.id, signal: new AbortController().signal };
+  const { seed } = await state.provider.prepareContinuable(request);
+  assert.equal(record.historyBoundarySeq, record.cutoffSeq + 1);
+  assert.equal(seed.at(-1).seq, record.historyBoundarySeq);
+  assert.deepEqual((await state.controller.catalog(parent, record)).catalog.models, state.models);
+  await state.controller.end(parent, record.id);
+  await assert.rejects(state.provider.prepareContinuable(request), /已结束/);
+});
 
 test('背景在打开时固定，忽略正在运行的轮次，边界不会成为任务', () => {
   const parent = parentFixture();

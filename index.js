@@ -3,15 +3,21 @@ import { PROVIDER } from './src/host/background.js';
 import { registerSidechatRemote } from './src/host/remote.js';
 
 export const name = 'dsh-sidechat';
-export const inject = ['subagents', 'agents', 'tools', 'typert', 'typertGateway', 'sessionController', 'skills', 'attachments', 'llm', 'permissionPresets', 'sandboxPolicy', 'approval'];
+export const inject = ['subagents', 'agents', 'tools', 'typert', 'typertGateway', 'skills', 'attachments', 'llm', 'permissionPresets', 'sandboxPolicy', 'approval'];
 
-export function apply(ctx) {
-  const controller = new SidechatController(ctx);
-  ctx.effect(() => ctx.reflect.provide('sidechat', controller));
-  ctx.effect(() => ctx.subagents.registerProvider({
+function sidechatProvider(controller) {
+  const provider = {
     name: PROVIDER,
-    inheritsParentContext: true,
     capabilities: { agentOptions: true, agentPreset: false, outputSchema: false, depthLimit: true },
+  };
+  if (!controller.usesSeed) {
+    // 新版自动继承取的是首问时的历史，改由创建监听器注入打开标签时的快照。
+    return { ...provider, inheritsParentContext: false, continuable: true };
+  }
+  // TODO(dsh-0.2): 后续版本移除旧版提供方的自定义历史种子。
+  return {
+    ...provider,
+    inheritsParentContext: true,
     async prepareContinuable({ sessionId, signal }) {
       signal.throwIfAborted();
       const record = controller.records.get(sessionId);
@@ -20,7 +26,13 @@ export function apply(ctx) {
       }
       return { seed: record.seed };
     },
-  }));
+  };
+}
+
+export function apply(ctx) {
+  const controller = new SidechatController(ctx);
+  ctx.effect(() => ctx.reflect.provide('sidechat', controller));
+  ctx.effect(() => ctx.subagents.registerProvider(sidechatProvider(controller)));
   ctx.on('agent/created', ({ agent }) => {
     controller.attachAgent(agent);
   });
