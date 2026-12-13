@@ -103,9 +103,9 @@ The workflow uses npm [Trusted Publishing](https://docs.npmjs.com/trusted-publis
 Before releasing, update the package version, the current version in both READMEs, and the corresponding changelog section, then commit the changes before creating the tag. A mismatched tag or a missing or empty changelog section fails the release.
 
 ```sh
-git tag -a v0.1.17 -m "Release v0.1.17"
+git tag -a v0.1.18 -m "Release v0.1.18"
 git push origin main
-git push origin v0.1.17
+git push origin v0.1.18
 ```
 
 The commands above use the current version as an example; replace it for subsequent releases. Preview the Release body before publishing:

@@ -103,9 +103,9 @@ npm 使用 [Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)。�
 发布前同步更新包版本、中英文 README 中的当前版本，并在更新日志中写入对应版本的说明，提交后再创建标签。标签与包版本不一致，或更新日志对应段落缺失、为空时，发布会失败。
 
 ```sh
-git tag -a v0.1.17 -m "发布 v0.1.17"
+git tag -a v0.1.18 -m "发布 v0.1.18"
 git push origin main
-git push origin v0.1.17
+git push origin v0.1.18
 ```
 
 以上以当前版本为例，发布后续版本时替换版本号。可在发布前预览 Release 正文：
