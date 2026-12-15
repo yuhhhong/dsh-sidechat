@@ -4,6 +4,11 @@
 
 [中文](<./README.md>) | English
 
+> [!IMPORTANT]
+> **Maintenance notice**
+>
+> We recommend using the official Sidechat plugin if your version of DSH supports it. We have no plans for further updates to this plugin unless special circumstances arise.
+
 A side chat plugin for DeepSeek Harness (DSH). It opens temporary side conversations in the right sidebar with a snapshot of the main conversation's background, so you can investigate questions, clarify details, or explore tangents without adding the discussion process to the main conversation context.
 
 ## Key Features
@@ -47,7 +52,7 @@ dsh plugin --profile web remove @yuhhhong/dsh-sidechat
 This source tree supports `>=0.2.2-rc.2 <0.3.0-0 || ^0.3.0-rc.1`. The plugin detects the available host APIs automatically.
 
 - **DSH 0.3** support starts at `0.3.0-rc.1`. Opening a side chat captures visible text from user messages, assistant replies and tool results through the last completed turn. The first question sends this snapshot as reference context. It excludes images, reasoning, tool arguments and system instructions. Upload any images you need directly in the side chat.
-- **DSH 0.2** retains the history seed and header catalog. **A future plugin release will remove 0.2 support.** No removal version has been set.
+- **DSH 0.2** retains the history seed and header catalog.
 
 ## Usage
 
