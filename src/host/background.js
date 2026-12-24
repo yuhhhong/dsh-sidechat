@@ -34,11 +34,11 @@ function visibleMessage(surface, event) {
   return event.type === 'user/message' ? event.data : event.data.message;
 }
 
-function referenceText(surface, events, cutoffSeq) {
+function referenceText(surface, events, cutoffSeq, visibleNodes) {
   const lines = [];
   // 只取当前可见的对话正文，避免重放被压缩的历史、工具参数、推理和系统指令。
   // TODO(dsh-0.2): 后续版本移除缺少可见节点列表时按事件顺序读取的兼容路径。
-  const nodes = surface?.nodes ?? events.map((event) => event.seq);
+  const nodes = visibleNodes ?? events.map((event) => event.seq);
   for (const seq of nodes) {
     const event = events[seq - events[0].seq];
     if (seq > cutoffSeq || event === undefined) {
@@ -59,13 +59,17 @@ function referenceText(surface, events, cutoffSeq) {
   return lines.join('\n\n');
 }
 
-export function captureBackground(parent, usesSeed = true) {
-  const events = parent.session.snapshotEvents();
+export async function captureBackground(parent, usesSeed = true) {
+  const { session } = parent;
+  // 与事件读取同时固定可见节点，避免等待期间主会话追加或压缩消息。
+  const surface = usesSeed ? undefined : session.surface;
+  const visibleNodes = surface?.nodes?.slice();
+  const events = typeof session.readEvents === 'function' ? await session.readEvents() : session.snapshotEvents();
   const boundary = events.findLastIndex((event) => event.type === 'turn/end');
   const cutoffSeq = events[boundary]?.seq ?? -1;
   const cutoffTime = events[boundary]?.time ?? Date.now();
   if (!usesSeed) {
-    const reference = referenceText(parent.session.surface, events, cutoffSeq);
+    const reference = boundary < 0 ? '' : referenceText(surface, events, cutoffSeq, visibleNodes);
     const text = [reference, boundaryText(parent.id)].filter(Boolean).join('\n\n');
     const background = userMessage(text, { kind: 'sidechat-background', form: 'context', summary: '侧聊打开时的主会话背景' });
     return { background, cutoffSeq, cutoffTime, historyBoundarySeq: -1 };

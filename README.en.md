@@ -49,9 +49,9 @@ dsh plugin --profile web remove @yuhhhong/dsh-sidechat
 
 ## DSH compatibility
 
-This source tree supports `>=0.2.2-rc.2 <0.3.0-0 || ^0.3.0-rc.1`. The plugin detects the available host APIs automatically.
+The plugin declares no DSH version requirement for installation or loading. Features depend on the host APIs available, which the plugin detects automatically.
 
-- **DSH 0.3** support starts at `0.3.0-rc.1`. Opening a side chat captures visible text from user messages, assistant replies and tool results through the last completed turn. The first question sends this snapshot as reference context. It excludes images, reasoning, tool arguments and system instructions. Upload any images you need directly in the side chat.
+- **DSH 0.3 / 0.4**: The plugin reads history asynchronously when available and falls back to synchronous reads on older hosts. Opening a side chat captures visible text from user messages, assistant replies and tool results through the last completed turn. The first question sends this snapshot as reference context. It excludes images, reasoning, tool arguments and system instructions. Upload any images you need directly in the side chat.
 - **DSH 0.2** retains the history seed and header catalog.
 
 ## Usage
@@ -76,7 +76,7 @@ This source tree supports `>=0.2.2-rc.2 <0.3.0-0 || ^0.3.0-rc.1`. The plugin det
 
 ## Local Development
 
-Search for `TODO(dsh-0.2)` when retiring 0.2 support. Remove the legacy provider, history seed, service fallbacks and header catalog integration, narrow `peerDependencies` and drop legacy-only tests. Keep the breadcrumb filter for 0.3.
+Search for `TODO(dsh-0.2)` when retiring 0.2 support. Remove the legacy provider, history seed, service fallbacks and header catalog integration and drop legacy-only tests. Keep the breadcrumb filter for newer hosts.
 
 Run syntax checks and tests:
 
@@ -108,9 +108,9 @@ The workflow uses npm [Trusted Publishing](https://docs.npmjs.com/trusted-publis
 Before releasing, update the package version, the current version in both READMEs, and the corresponding changelog section, then commit the changes before creating the tag. A mismatched tag or a missing or empty changelog section fails the release.
 
 ```sh
-git tag -a v0.1.18 -m "Release v0.1.18"
+git tag -a v0.1.19 -m "Release v0.1.19"
 git push origin main
-git push origin v0.1.18
+git push origin v0.1.19
 ```
 
 The commands above use the current version as an example; replace it for subsequent releases. Preview the Release body before publishing:

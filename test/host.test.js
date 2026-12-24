@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
 import { apply } from '../index.js';
 import { captureBackground } from '../src/host/background.js';
 import { SidechatController } from '../src/host/controller.js';
@@ -177,6 +180,97 @@ function mount(state, local) {
   apply(ctx);
 }
 
+test('包清单不声明 DSH 宿主版本要求', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(manifest.engines?.dsh, undefined);
+  assert.deepEqual(Object.keys(manifest.peerDependencies ?? {}).filter(name => /^@deepseek-ai\/dsh(?:-|$)/.test(name)), []);
+});
+
+test('桌面宿主：侧聊只捕获打开时已完成的可见消息', { skip: !process.versions.electron || !process.env.DSH_INSTALL_DIR }, async t => {
+  const load = createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json'));
+  if (/^0\.[0-3]\./.test(load('@deepseek-ai/dsh/package.json').version)) {
+    return t.skip('需要 DSH 0.4 或更新的桌面宿主');
+  }
+  const { Context } = load('@deepseek-ai/cordis');
+  const { buildSessionHeader, checkSessionLog } = load('@deepseek-ai/dsh-session');
+  const { ArraySessionData, SessionDataService } = load('@deepseek-ai/dsh-session-data');
+  const { SessionStore } = load('@deepseek-ai/dsh-session-store');
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  const service = new SessionDataService(ctx);
+  const sessions = new SessionStore(ctx);
+  const id = 'sidechat-test';
+  const data = new ArraySessionData(checkSessionLog(id, buildSessionHeader(id), [], 0, 'snapshot'), service);
+  const session = sessions.prepare(data, { mode: 'create' });
+  const detach = sessions.enter(session);
+  sessions.announce(session);
+  try {
+    const append = (turn, text) => {
+      session.append('turn/start', { turn });
+      session.append('user/message', { id: `question-${turn}`, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] }, { surfaceOp: 'append' });
+      session.append('turn/end', { turn, reason: { kind: 'completed' } });
+    };
+    append(1, '打开前的问题');
+    const pending = captureBackground({ id, session }, false);
+    append(2, '打开后的问题');
+    const text = (await pending).background.content[0].text;
+    assert.match(text, /打开前的问题/);
+    assert.doesNotMatch(text, /打开后的问题/);
+  } finally {
+    detach();
+  }
+});
+
+test('异步读取固定可见节点，取消、卸载和并发上限均在读取结束后生效', async () => {
+  const state = harness();
+  mount(state, { continuable: true });
+  const parent = parentFixture();
+  parent.session.snapshotEvents = () => assert.fail('新版不应读取同步快照');
+  parent.session.readEvents = async () => parent.events.slice();
+  parent.session.surface = { nodes: [1] };
+  const create = signal => state.controller.execute(parent, { action: 'create' }, signal);
+  const abort = new AbortController();
+  const cancelled = create(abort.signal);
+  abort.abort();
+  await assert.rejects(cancelled, { name: 'AbortError' });
+  assert.equal(state.controller.records.size, 0);
+  const results = Promise.allSettled([create(), create(), create(), create()]);
+  parent.session.surface.nodes.length = 0;
+  const entries = await results;
+  assert.equal(entries.filter(entry => entry.status === 'fulfilled').length, 3);
+  assert.match(entries.find(entry => entry.status === 'rejected').reason.message, /最多打开 3 个/);
+  for (const record of state.controller.records.values()) {
+    assert.match(record.background.content[0].text, /已完成的问题/);
+  }
+  const pending = create();
+  await state.controller.dispose();
+  await assert.rejects(pending, /服务已关闭/);
+  assert.equal(state.controller.records.size, 0);
+});
+
+test('远程技能目录遵守当前主机限制，启动侧聊不替换本地工作目录', async () => {
+  const state = harness();
+  const parent = parentFixture();
+  state.ctx.workingDirectory = { get: () => '/project', host: () => ({ id: 'remote', cwd: '/checkout' }) };
+  state.ctx.execHostPolicy = { canSwitchHosts: session => session !== parent.session };
+  const skill = (name, resourceBase) => ({ name, resourceBase, invocation: { userInvocable: true } });
+  state.ctx.skills.list = async options => {
+    state.skillLookups.push(options);
+    return [skill('local', { kind: 'directory' }), skill('other', { kind: 'directory', host: 'other' }),
+      skill('remote', { kind: 'directory', host: 'remote' }), skill('web', { kind: 'url' }), skill('inline')];
+  };
+  const { record } = await state.controller.create(parent);
+  const names = async () => (await state.controller.catalog(parent, record)).catalog.skills.map(item => item.name);
+  assert.deepEqual(await names(), ['remote', 'web', 'inline']);
+  assert.equal(state.skillLookups[0].host, 'remote');
+  assert.equal(state.skillLookups[0].cwd, '/checkout');
+  assert.equal(state.skillLookups[0].hostIsOnlyMachine, true);
+  await state.controller.send(parent, { id: record.id, text: '开始' });
+  assert.equal(state.starts[0].cwd, '/project');
+  assert.deepEqual(await names(), ['local', 'other', 'remote', 'web', 'inline']);
+  assert.equal(state.skillLookups[1].hostIsOnlyMachine, false);
+});
+
 test('内置提供方尚未挂载时，两版宿主仍可注册侧聊并读取模型目录', async () => {
   const legacy = harness();
   const modern = harness();
@@ -185,7 +279,7 @@ test('内置提供方尚未挂载时，两版宿主仍可注册侧聊并读取�
   for (const state of [legacy, modern]) {
     mount(state);
     const parent = parentFixture();
-    const { record } = state.controller.create(parent);
+    const { record } = await state.controller.create(parent);
     assert.deepEqual((await state.controller.catalog(parent, record)).catalog.models, state.models);
     assert.equal(record.historyBoundarySeq, state === legacy ? record.cutoffSeq + 1 : -1);
   }
@@ -218,7 +312,7 @@ test('新版使用独立可续聊提供方，首问只注入打开时已完成�
     nodes: [1, 3, 4, 5, 7],
     deriveEventMessage: (event) => event.seq === 1 ? { role: 'user', ...event.data } : event.data.message,
   };
-  const { record } = state.controller.create(parent);
+  const { record } = await state.controller.create(parent);
   assert.equal(record.cutoffSeq, 6);
   assert.equal(record.cutoffTime, 123);
   assert.equal(record.historyBoundarySeq, -1);
@@ -246,16 +340,16 @@ test('新版使用独立可续聊提供方，首问只注入打开时已完成�
   await state.controller.end(parent, record.id);
 });
 
-test('缺少投影方法时兼容非零起始序号，投影主动隐藏的正文不回退', () => {
+test('缺少投影方法时兼容非零起始序号，投影主动隐藏的正文不回退', async () => {
   const parent = parentFixture();
   for (const event of parent.events) {
     event.seq += 200;
   }
-  const snapshot = captureBackground(parent, false);
+  const snapshot = await captureBackground(parent, false);
   assert.equal(snapshot.cutoffSeq, 202);
   assert.match(snapshot.background.content[0].text, /已完成的问题/);
   parent.session.surface = { nodes: [201], deriveEventMessage: () => null };
-  assert.doesNotMatch(captureBackground(parent, false).background.content[0].text, /已完成的问题/);
+  assert.doesNotMatch((await captureBackground(parent, false)).background.content[0].text, /已完成的问题/);
 });
 
 test('旧版提供方可独立兼容新版目录，种子保持原有历史序号与关闭校验', async () => {
@@ -265,7 +359,7 @@ test('旧版提供方可独立兼容新版目录，种子保持原有历史序�
   mount(state, { prepareContinuable() {} });
   assert.equal(state.provider.inheritsParentContext, true);
   const parent = parentFixture();
-  const { record } = state.controller.create(parent);
+  const { record } = await state.controller.create(parent);
   const request = { sessionId: record.id, signal: new AbortController().signal };
   const { seed } = await state.provider.prepareContinuable(request);
   assert.equal(record.historyBoundarySeq, record.cutoffSeq + 1);
@@ -275,9 +369,9 @@ test('旧版提供方可独立兼容新版目录，种子保持原有历史序�
   await assert.rejects(state.provider.prepareContinuable(request), /已结束/);
 });
 
-test('背景在打开时固定，忽略正在运行的轮次，边界不会成为任务', () => {
+test('背景在打开时固定，忽略正在运行的轮次，边界不会成为任务', async () => {
   const parent = parentFixture();
-  const background = captureBackground(parent);
+  const background = await captureBackground(parent);
   assert.equal(background.cutoffSeq, 2);
   assert.equal(background.seed.length, 4);
   assert.match(background.seed.at(-1).data.content[0].text, /reference context only/);
@@ -289,14 +383,14 @@ test('背景在打开时固定，忽略正在运行的轮次，边界不会成�
 test('空白侧聊不启动模型，第四条创建被拒绝，关闭第二条后新建允许重名', async () => {
   const state = harness();
   const parent = parentFixture();
-  const first = state.controller.create(parent).record;
-  const second = state.controller.create(parent).record;
-  const third = state.controller.create(parent).record;
+  const first = (await state.controller.create(parent)).record;
+  const second = (await state.controller.create(parent)).record;
+  const third = (await state.controller.create(parent)).record;
   assert.deepEqual([first.title, second.title, third.title], ['侧边聊天 1', '侧边聊天 2', '侧边聊天 3']);
   assert.equal(state.starts.length, 0);
-  assert.throws(() => state.controller.create(parent), /最多打开 3 个/);
+  await assert.rejects(state.controller.create(parent), /最多打开 3 个/);
   await state.controller.end(parent, second.id);
-  const response = state.controller.create(parent);
+  const response = await state.controller.create(parent);
   assert.equal(response.record.title, '侧边聊天 3');
   assert.deepEqual(response.records.map((record) => record.title), ['侧边聊天 1', '侧边聊天 3', '侧边聊天 3']);
 });
@@ -305,19 +399,19 @@ test('新建编号只统计同一主会话，全部关闭后从一开始', async
   const state = harness();
   const parent = parentFixture();
   const other = { ...parentFixture(), id: 'other' };
-  const first = state.controller.create(parent).record;
-  assert.equal(state.controller.create(other).record.title, '侧边聊天 1');
-  assert.equal(state.controller.create(parent).record.title, '侧边聊天 2');
-  assert.equal(state.controller.create(other).record.title, '侧边聊天 2');
+  const first = (await state.controller.create(parent)).record;
+  assert.equal((await state.controller.create(other)).record.title, '侧边聊天 1');
+  assert.equal((await state.controller.create(parent)).record.title, '侧边聊天 2');
+  assert.equal((await state.controller.create(other)).record.title, '侧边聊天 2');
   await state.controller.end(parent, first.id);
   await state.controller.end(parent, state.controller.list(parent.id).records[0].id);
-  assert.equal(state.controller.create(parent).record.title, '侧边聊天 1');
+  assert.equal((await state.controller.create(parent)).record.title, '侧边聊天 1');
 });
 
 test('首问采用 caller 投递和打开时的模型，空闲保留非唤醒租约', async () => {
   const state = harness();
   const parent = parentFixture();
-  const record = state.controller.create(parent).record;
+  const record = (await state.controller.create(parent)).record;
   parent.model.current = () => ({ provider: 'fixture', model: 'later' });
   const response = await state.controller.send(parent, { id: record.id, text: '检查活动时间在哪里配置' });
   assert.equal(state.starts[0].delivery, 'caller');
@@ -338,7 +432,7 @@ test('首问继承主会话预设，不显式请求独立预设', async () => {
   const state = harness();
   const parent = parentFixture();
   parent.ctx.get = (name) => name === 'agentPresets' ? { composedPreset: () => 'parent-preset' } : undefined;
-  const record = state.controller.create(parent).record;
+  const record = (await state.controller.create(parent)).record;
   await state.controller.send(parent, { id: record.id, text: '查看当前背景' });
   assert.equal(Object.hasOwn(state.starts[0], 'agentPreset'), false);
   await state.controller.end(parent, record.id);
@@ -347,7 +441,7 @@ test('首问继承主会话预设，不显式请求独立预设', async () => {
 test('首问启动期间的停止等待启动完成，再中断当前回答并保留侧聊', async () => {
   const state = harness();
   const parent = parentFixture();
-  const record = state.controller.create(parent).record;
+  const record = (await state.controller.create(parent)).record;
   const entered = Promise.withResolvers();
   const gate = Promise.withResolvers();
   const start = state.ctx.subagents.startActivation;
@@ -387,7 +481,7 @@ test('首问启动期间的停止等待启动完成，再中断当前回答并�
 test('首问启动失败时停止请求明确失败，后续首问仍可重新发送', async () => {
   const state = harness();
   const parent = parentFixture();
-  const record = state.controller.create(parent).record;
+  const record = (await state.controller.create(parent)).record;
   const entered = Promise.withResolvers();
   const gate = Promise.withResolvers();
   const start = state.ctx.subagents.startActivation;
@@ -411,7 +505,7 @@ test('首问启动失败时停止请求明确失败，后续首问仍可重新�
 test('启动期间停止与关闭并发时，不中断已关闭的侧聊且正常释放资源', async () => {
   const state = harness();
   const parent = parentFixture();
-  const record = state.controller.create(parent).record;
+  const record = (await state.controller.create(parent)).record;
   const entered = Promise.withResolvers();
   const gate = Promise.withResolvers();
   const start = state.ctx.subagents.startActivation;
@@ -438,7 +532,7 @@ test('启动期间停止与关闭并发时，不中断已关闭的侧聊且正�
 test('其他主会话不能操作本侧聊', async () => {
   const state = harness();
   const parent = parentFixture();
-  const record = state.controller.create(parent).record;
+  const record = (await state.controller.create(parent)).record;
   await assert.rejects(state.controller.end({ id: 'other' }, record.id), /不属于/);
   assert.throws(() => state.controller.stop({ id: 'other' }, record.id), /不属于/);
 });
@@ -446,7 +540,7 @@ test('其他主会话不能操作本侧聊', async () => {
 test('目录不启动 Agent，技能视角在首问前用主会话、启动后用侧聊', async () => {
   const state = harness();
   const parent = parentFixture();
-  const record = state.controller.create(parent).record;
+  const record = (await state.controller.create(parent)).record;
   const first = await state.controller.catalog(parent, { id: record.id });
   assert.equal(state.starts.length, 0);
   assert.equal(state.skillLookups[0].scope, parent);
@@ -468,7 +562,7 @@ test('目录不启动 Agent，技能视角在首问前用主会话、启动后�
 test('模型和思考强度在首问前后及回答中可选择，拒绝目录外模型和无效强度', async () => {
   const state = harness();
   const parent = parentFixture();
-  const record = state.controller.create(parent).record;
+  const record = (await state.controller.create(parent)).record;
   const selected = { provider: 'fixture', model: 'current', reasoningEffort: 'high' };
   const response = await state.controller.selectModel(parent, { id: record.id, selection: selected });
   assert.deepEqual(response.record.selection, selected);
@@ -492,7 +586,7 @@ test('打开时选中默认，启动后固定工作区内修改与 never，不�
     const spec = permissionSpecs[preset];
     parent.events.splice(2, 0, { type: 'permission/preset', data: { preset } }, { type: 'sandbox/mode', data: { mode: spec.sandbox } }, { type: 'approval/policy', data: { policy: spec.approval } });
     const parentEvents = structuredClone(parent.events);
-    const record = state.controller.create(parent).record;
+    const record = (await state.controller.create(parent)).record;
     assert.equal(record.permission, 'default');
     await state.controller.send(parent, { id: record.id, text: '开始' });
     const child = state.agents.get(record.id);
@@ -517,7 +611,7 @@ test('没有已完成轮次时仍使用侧聊默认权限，不继承全局完�
     if (running) {
       parent.events.push({ seq: 3, type: 'turn/start', data: { turn: 1 } }, { seq: 4, type: 'user/message', data: { content: [{ type: 'text', text: '尚未完成的问题' }] } });
     }
-    const record = state.controller.create(parent).record;
+    const record = (await state.controller.create(parent)).record;
     assert.equal(record.permission, 'default');
     assert.equal(record.cutoffSeq, -1);
     assert.equal(state.controller.records.get(record.id).seed.length, 1);
@@ -535,7 +629,7 @@ test('没有已完成轮次时仍使用侧聊默认权限，不继承全局完�
 test('首问前选择宿主权限只保存，启动时完整应用原生预设', async () => {
   const state = harness();
   const parent = parentFixture();
-  const record = state.controller.create(parent).record;
+  const record = (await state.controller.create(parent)).record;
   const response = await state.controller.execute(parent, { action: 'selectPermission', id: record.id, permission: 'workspace-write' });
   assert.equal(response.record.permission, 'workspace-write');
   assert.equal(state.starts.length, 0);
@@ -549,7 +643,7 @@ test('首问前选择宿主权限只保存，启动时完整应用原生预设',
 test('首问前可从宿主预设切回默认，启动后可在默认和宿主预设之间切换', async () => {
   const state = harness();
   const parent = parentFixture();
-  const record = state.controller.create(parent).record;
+  const record = (await state.controller.create(parent)).record;
   state.controller.selectPermission(parent, { id: record.id, permission: 'read-only' });
   assert.equal(state.controller.selectPermission(parent, { id: record.id, permission: 'default' }).record.permission, 'default');
   assert.equal(state.starts.length, 0);
@@ -568,8 +662,8 @@ test('首问前可从宿主预设切回默认，启动后可在默认和宿主�
 test('运行中可切换当前侧聊权限，自动审查按显式预设恢复 ask，其他会话不受影响', async () => {
   const state = harness();
   const parent = parentFixture();
-  const first = state.controller.create(parent).record;
-  const second = state.controller.create(parent).record;
+  const first = (await state.controller.create(parent)).record;
+  const second = (await state.controller.create(parent)).record;
   await state.controller.send(parent, { id: first.id, text: '开始' });
   await state.controller.send(parent, { id: second.id, text: '另一个侧聊' });
   const child = state.agents.get(first.id);
@@ -590,7 +684,7 @@ test('主会话自动审查不改变侧聊默认，模型与权限切换仍受�
   const state = harness();
   const parent = parentFixture();
   parent.events.splice(2, 0, { type: 'permission/preset', data: { preset: 'auto' } }, { type: 'sandbox/mode', data: { mode: 'danger-full-access' } });
-  const record = state.controller.create(parent).record;
+  const record = (await state.controller.create(parent)).record;
   assert.equal(record.permission, 'default');
   await state.controller.send(parent, { id: record.id, text: '开始' });
   const child = state.agents.get(record.id);
@@ -611,7 +705,7 @@ test('主会话自动审查不改变侧聊默认，模型与权限切换仍受�
 test('文件和图片可在首问前上传，首问保留 Skill 开头并使用宿主文件句柄', async () => {
   const state = harness();
   const parent = parentFixture();
-  const record = state.controller.create(parent).record;
+  const record = (await state.controller.create(parent)).record;
   const file = (await state.controller.upload(parent, { id: record.id, name: '报告.txt', mediaType: 'text/plain', data: Buffer.from('文件内容').toString('base64') })).attachment;
   const image = (await state.controller.upload(parent, { id: record.id, name: '截图.png', mediaType: 'image/png', data: 'aW1hZ2U=' })).attachment;
   assert.equal(state.starts.length, 0);
@@ -629,7 +723,7 @@ test('文件和图片可在首问前上传，首问保留 Skill 开头并使用�
 test('续聊统一走托管用户 prompt，通用文件适配为原生句柄，图片重新编码', async () => {
   const state = harness();
   const parent = parentFixture();
-  const record = state.controller.create(parent).record;
+  const record = (await state.controller.create(parent)).record;
   await state.controller.send(parent, { id: record.id, text: '开始' });
   const file = (await state.controller.upload(parent, { id: record.id, name: '附件.pdf', mediaType: 'application/pdf', data: 'cGRm' })).attachment;
   const image = (await state.controller.upload(parent, { id: record.id, name: '图片.png', mediaType: 'image/png', data: 'aW1hZ2U=' })).attachment;
@@ -650,7 +744,7 @@ test('续聊统一走托管用户 prompt，通用文件适配为原生句柄，�
 test('纯附件可发送，失败保留上传，成功请求重试不重复接纳', async () => {
   const state = harness();
   const parent = parentFixture();
-  const record = state.controller.create(parent).record;
+  const record = (await state.controller.create(parent)).record;
   const attachment = (await state.controller.upload(parent, { id: record.id, name: '资料.txt', mediaType: 'text/plain', data: 'ZmlsZQ==' })).attachment;
   const request = { id: record.id, text: '', attachments: [attachment.id], requestId: 'first' };
   const first = await state.controller.send(parent, request);
@@ -676,7 +770,7 @@ test('未显式选择时首问与图片能力校验使用同一个宿主默认�
   const parent = parentFixture();
   parent.model.current = () => undefined;
   parent.options = {};
-  const record = state.controller.create(parent).record;
+  const record = (await state.controller.create(parent)).record;
   const image = (await state.controller.upload(parent, { id: record.id, name: '图片.png', mediaType: 'image/png', data: 'aW1hZ2U=' })).attachment;
   const result = await state.controller.send(parent, { id: record.id, attachments: [image.id] });
   assert.equal(state.starts[0].agentOptions.model, state.models.default.model);
@@ -686,7 +780,7 @@ test('未显式选择时首问与图片能力校验使用同一个宿主默认�
 test('明确不支持图片的模型在首问前拒绝图片且保留附件', async () => {
   const state = harness();
   const parent = parentFixture();
-  const record = state.controller.create(parent).record;
+  const record = (await state.controller.create(parent)).record;
   const image = (await state.controller.upload(parent, { id: record.id, name: '图片.png', mediaType: 'image/png', data: 'aW1hZ2U=' })).attachment;
   await assert.rejects(state.controller.send(parent, { id: record.id, attachments: [image.id], selection: { provider: 'fixture', model: 'next' } }), /不支持图片/);
   assert.equal(state.starts.length, 0);
@@ -696,8 +790,8 @@ test('明确不支持图片的模型在首问前拒绝图片且保留附件', as
 test('附件标识仅对所属侧聊有效，释放实例后不借普通会话恢复', async () => {
   const state = harness();
   const parent = parentFixture();
-  const first = state.controller.create(parent).record;
-  const second = state.controller.create(parent).record;
+  const first = (await state.controller.create(parent)).record;
+  const second = (await state.controller.create(parent)).record;
   const attachment = (await state.controller.upload(parent, { id: first.id, name: '资料.txt', mediaType: 'text/plain', data: 'ZmlsZQ==' })).attachment;
   await assert.rejects(state.controller.send(parent, { id: second.id, attachments: [attachment.id] }), /不属于当前侧聊/);
   await state.controller.send(parent, { id: first.id, text: '开始' });

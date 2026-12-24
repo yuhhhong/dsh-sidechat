@@ -1,6 +1,6 @@
 {
   "name": "@yuhhhong/dsh-sidechat",
-  "version": "0.1.18",
+  "version": "0.1.19",
   "type": "module",
   "description": "在主会话右侧进行带背景的临时讨论，使用托管子代理与原生标签。",
   "license": "MIT",
@@ -18,7 +18,6 @@
     "test": "node --test test/*.test.js",
     "check": "node --check index.js && node --check client.js && node --check src/host/controller.js && node --check src/host/input.js && node --check src/host/remote.js && node --check scripts/release-notes.mjs"
   },
-  "peerDependencies": { "@deepseek-ai/dsh": ">=0.2.2-rc.2 <0.3.0-0 || ^0.3.0-rc.1" },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": {

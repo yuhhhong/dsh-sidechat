@@ -15,6 +15,23 @@ function currentDirectory(ctx, session) {
   return session.header.cwd;
 }
 
+function skillLocation(ctx, session, cwd) {
+  const host = service(ctx, 'workingDirectory')?.host?.(session);
+  if (!host) {
+    return { cwd };
+  }
+  const hostIsOnlyMachine = service(ctx, 'execHostPolicy')?.canSwitchHosts?.(session) === false;
+  return { cwd: host.cwd, host: host.id, hostIsOnlyMachine };
+}
+
+function visibleSkill(location, skill) {
+  if (!skill.invocation.userInvocable) {
+    return false;
+  }
+  const base = skill.resourceBase;
+  return !location.hostIsOnlyMachine || base === undefined || base.kind === 'url' || (base.kind === 'directory' && base.host === location.host);
+}
+
 function modelCatalog(ctx) {
   const models = service(ctx, 'modelController');
   if (typeof models?.catalog === 'function') {
@@ -46,6 +63,7 @@ export class SidechatController {
   constructor(ctx) {
     this.ctx = ctx;
     this.usesSeed = usesHistorySeed(ctx);
+    this.disposed = false;
     this.bootId = randomUUID();
     this.records = new Map();
     this.closed = new Set();
@@ -101,15 +119,21 @@ export class SidechatController {
     }
   }
 
-  create(parent) {
+  async create(parent, signal) {
+    const selection = parent.model.current();
+    const agentOptions = { ...parent.options, ...selection };
+    const cwd = currentDirectory(this.ctx, parent.session);
+    const background = await captureBackground(parent, this.usesSeed);
+    signal?.throwIfAborted();
+    if (this.disposed) {
+      throw new Error('侧聊服务已关闭。');
+    }
+    // 读取后再计数，确保并发创建不会超过上限。
     const count = this.list(parent.id).records.length;
     if (count >= LIMIT) {
       throw new Error('当前主会话最多打开 3 个侧聊，请先关闭不用的侧聊。');
     }
     const number = count + 1;
-    const background = captureBackground(parent, this.usesSeed);
-    const selection = parent.model.current();
-    const agentOptions = { ...parent.options, ...selection };
     if (selection !== undefined && selection.reasoningEffort === undefined) {
       delete agentOptions.reasoningEffort;
     }
@@ -128,7 +152,7 @@ export class SidechatController {
       requests: new Map(),
       submitting: null,
       selecting: false,
-      cwd: currentDirectory(this.ctx, parent.session),
+      cwd,
       controller: new AbortController(),
       activation: null,
       starting: null,
@@ -149,12 +173,14 @@ export class SidechatController {
   async catalog(parent, input, signal) {
     const record = this.requireRecord(parent, input.id);
     const child = this.requireChild(record);
+    const scope = child ?? parent;
+    const location = skillLocation(this.ctx, scope.session, child === undefined ? record.cwd : currentDirectory(this.ctx, child.session));
     const [models, skills] = await Promise.all([
       modelCatalog(this.ctx),
-      this.ctx.skills.list({ scope: child ?? parent, cwd: child === undefined ? record.cwd : currentDirectory(this.ctx, child.session), signal }),
+      this.ctx.skills.list({ scope, ...location, signal }),
     ]);
     const permissions = this.ctx.permissionPresets.catalog();
-    return { ...this.list(parent.id), record: this.describe(record), catalog: { models, permissions: { ...permissions, options: [{ value: 'default', name: '默认' }, ...permissions.options] }, skills: skills.filter((skill) => skill.invocation.userInvocable), selection: currentSelection(record, child) ?? models.default } };
+    return { ...this.list(parent.id), record: this.describe(record), catalog: { models, permissions: { ...permissions, options: [{ value: 'default', name: '默认' }, ...permissions.options] }, skills: skills.filter((skill) => visibleSkill(location, skill)), selection: currentSelection(record, child) ?? models.default } };
   }
 
   async upload(parent, input, signal) {
@@ -415,7 +441,7 @@ export class SidechatController {
         return this.list(parent.id);
       }
       case 'create': {
-        return this.create(parent);
+        return this.create(parent, signal);
       }
       case 'send': {
         return this.send(parent, input, signal);
@@ -445,6 +471,7 @@ export class SidechatController {
   }
 
   async dispose() {
+    this.disposed = true;
     await Promise.all([...this.records.values()].map((record) => this.endRecord(record)));
   }
 }
