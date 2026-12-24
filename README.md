@@ -101,7 +101,7 @@ npm test
 
 分支推送和 PR 会触发 [CI 工作流](<./.github/workflows/ci.yml>)，使用 Node.js 24 运行语法检查和测试。检查使用 Node.js 内置模块，无需安装依赖；需要 Electron 与 DSH 安装目录的宿主集成测试在普通 Node.js 环境中跳过。
 
-推送 `v` 前缀标签后，[发布工作流](<./.github/workflows/release.yml>) 核对标签与 [package.json](<./package.json>) 的版本，从 [更新日志](<./CHANGELOG.md>) 提取说明，并运行语法检查和测试。全部通过后，先打包并公开发布到 npm，再创建 GitHub Release，不附带压缩包。
+推送 `v` 前缀标签后，[发布工作流](<./.github/workflows/release.yml>) 核对标签与 [package.json](<./package.json>) 的版本，从 [更新日志](<./CHANGELOG.md>) 提取说明，并运行语法检查和测试。全部通过后，先打包并公开发布到 npm，再请求 npmmirror 同步，最后创建 GitHub Release，不附带压缩包。镜像更新可能延迟，同步请求失败只会产生警告，不影响 GitHub Release。
 
 npm 使用 [Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)。在 npm 包设置中授权 GitHub Actions（账号 `yuhhhong`、仓库 `dsh-sidechat`、工作流 `release.yml`，允许 `npm publish`，不填 Environment），无需配置 `NPM_TOKEN`。
 

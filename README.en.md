@@ -101,7 +101,7 @@ After changing Host or client files, exit and restart DSH to republish and reloa
 
 Branch pushes and pull requests trigger the [CI workflow](<./.github/workflows/ci.yml>), which runs syntax checks and tests on Node.js 24. These checks use Node.js built-in modules and require no dependency installation. The host integration test that requires Electron and a DSH installation directory is skipped in a regular Node.js environment.
 
-Pushing a `v`-prefixed tag triggers the [release workflow](<./.github/workflows/release.yml>). It verifies the tag against the version in [package.json](<./package.json>), extracts the release notes from the [changelog](<./CHANGELOG.md>), and runs syntax checks and tests. Once all checks pass, it packs and publishes the public npm package, then creates a GitHub Release without an attached archive.
+Pushing a `v`-prefixed tag triggers the [release workflow](<./.github/workflows/release.yml>). It verifies the tag against the version in [package.json](<./package.json>), extracts the release notes from the [changelog](<./CHANGELOG.md>), and runs syntax checks and tests. Once all checks pass, it packs and publishes the public npm package, requests an npmmirror sync, then creates a GitHub Release without an attached archive. Mirror updates may take time. A failed sync request produces a warning but does not block the GitHub Release.
 
 The workflow uses npm [Trusted Publishing](https://docs.npmjs.com/trusted-publishers/). In the npm package settings, authorize GitHub Actions for owner `yuhhhong`, repository `dsh-sidechat`, and workflow `release.yml`. Allow `npm publish` and leave Environment blank. No `NPM_TOKEN` is needed.
 
